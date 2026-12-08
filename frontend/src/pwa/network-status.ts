@@ -56,6 +56,7 @@ import {
   updateQueueItem,
 } from '@/data/local-store'
 import { moduleMeta, createEntrySync, runActionSync } from '@/api/local-service'
+import { reconcileReadingItem } from '@/api/reading-recovery'
 
 let syncInProgress = false
 let syncTimer: ReturnType<typeof setTimeout> | null = null
@@ -79,6 +80,17 @@ export async function triggerSync(): Promise<{ synced: number; failed: number }>
       try {
         switch (item.action) {
           case 'create': {
+            // 读数抄表走幂等恢复通道：先核对台账是否已落单，
+            // 已落单只采纳原编号，未落盘才首次登记，杜绝重传重复计数。
+            if (item.moduleKey === 'reading') {
+              const result = await reconcileReadingItem(item, { channel: 'auto' })
+              if (result.ok) {
+                synced++
+              } else {
+                throw new Error(result.message)
+              }
+              break
+            }
             const result = createEntrySync(
               item.moduleKey,
               item.payload as Record<string, string>,

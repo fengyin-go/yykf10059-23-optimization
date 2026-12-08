@@ -1,6 +1,5 @@
 import { SEED_ROWS } from './seed'
 import type { EntryRow, OfflineQueueItem, CrossModuleLink } from './types'
-
 // ── IndexedDB 离线持久化层 ──
 const DB_NAME = 'patrol-notes-db'
 const DB_VERSION = 2
@@ -100,6 +99,16 @@ async function idbGetAll(storeName: string): Promise<unknown[]> {
 // ── localStorage 回退 ──
 const STORAGE_KEY = 'patrol-notes:entries'
 
+/** 只保留「模块 key → 行数组」，滤掉历史上可能混入的 {key,value} 包装字段 */
+function sanitizeRowsMap(raw: unknown): Record<string, EntryRow[]> | null {
+  if (!raw || typeof raw !== 'object') return null
+  const map: Record<string, EntryRow[]> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (Array.isArray(value)) map[key] = value as EntryRow[]
+  }
+  return Object.keys(map).length > 0 ? map : null
+}
+
 function readStorage(): Record<string, EntryRow[]> {
   const fallback = clone(SEED_ROWS)
   if (typeof window === 'undefined' || !window.localStorage) return fallback
@@ -109,12 +118,35 @@ function readStorage(): Record<string, EntryRow[]> {
     return fallback
   }
   try {
-    const parsed = JSON.parse(raw) as Record<string, EntryRow[]>
-    return { ...fallback, ...parsed }
+    const parsed = sanitizeRowsMap(JSON.parse(raw))
+    return { ...fallback, ...(parsed ?? {}) }
   } catch {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
     return fallback
   }
+}
+
+/** 直接读取 localStorage 中的台账副本（不触发播种写入） */
+function readStorageMap(): Record<string, EntryRow[]> | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null
+  const raw = window.localStorage.getItem(STORAGE_KEY)
+  if (!raw) return null
+  try {
+    return sanitizeRowsMap(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+/** 解开 IndexedDB entries 存储里的 { key:'entries', value:<rows> } 包装 */
+function unwrapEntriesRecord(stored: unknown): Record<string, EntryRow[]> | null {
+  if (!stored || typeof stored !== 'object') return null
+  const record = stored as { key?: string; value?: unknown }
+  if (record.key === 'entries' && record.value) {
+    return sanitizeRowsMap(record.value)
+  }
+  // 兼容直接存放 rows map 的形态
+  return sanitizeRowsMap(stored)
 }
 
 // ── 内存缓存 ──
@@ -122,16 +154,27 @@ let cache: Record<string, EntryRow[]> | null = null
 
 async function ensureCache(): Promise<Record<string, EntryRow[]>> {
   if (cache) return cache
+  const lsMap = readStorageMap()
+  let idbMap: Record<string, EntryRow[]> | null = null
   try {
-    const stored = await idbGet(ENTRIES_STORE, 'entries') as Record<string, EntryRow[]> | undefined
-    if (stored && Object.keys(stored).length > 0) {
-      cache = { ...clone(SEED_ROWS), ...stored }
-    } else {
-      cache = readStorage()
-      await persistCache()
-    }
+    idbMap = unwrapEntriesRecord(await idbGet(ENTRIES_STORE, 'entries'))
   } catch {
-    cache = readStorage()
+    idbMap = null
+  }
+  // localStorage 是 README 约定的业务持久化主副本（外部播种也写这里），
+  // IndexedDB 为镜像；两者与示例数据合并，刷新 / 重开后 R17 等已落单状态不丢。
+  cache = { ...clone(SEED_ROWS), ...(idbMap ?? {}), ...(lsMap ?? {}) }
+  if (!lsMap && !idbMap) {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(cache))
+      }
+      await idbPut(ENTRIES_STORE, { key: 'entries', value: cache })
+    } catch {
+      // 存储不可用时仅保留内存缓存
+    }
+  } else {
+    await persistCache().catch(() => undefined)
   }
   return cache
 }
@@ -182,35 +225,97 @@ export function storageKey(): string {
 }
 
 // ── 离线队列管理 ──
+const QUEUE_LS_KEY = 'patrol-notes:offline-queue'
+const SYNC_BLOB_LS_KEY = 'patrol-notes:sync-blobs'
+
+function readQueueFromLS(): OfflineQueueItem[] {
+  if (typeof window === 'undefined' || !window.localStorage) return []
+  try {
+    const raw = window.localStorage.getItem(QUEUE_LS_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? (parsed as OfflineQueueItem[]) : []
+  } catch {
+    return []
+  }
+}
+
+function writeQueueToLS(items: OfflineQueueItem[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    window.localStorage.setItem(QUEUE_LS_KEY, JSON.stringify(items))
+  } catch {
+    // 配额或隐私模式下忽略镜像失败，IndexedDB 仍是主存储
+  }
+}
+
+function readSyncBlobsFromLS(): Record<string, unknown> {
+  if (typeof window === 'undefined' || !window.localStorage) return {}
+  try {
+    const raw = window.localStorage.getItem(SYNC_BLOB_LS_KEY)
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeSyncBlobsToLS(blobs: Record<string, unknown>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    window.localStorage.setItem(SYNC_BLOB_LS_KEY, JSON.stringify(blobs))
+  } catch {
+    // ignore
+  }
+}
+
+/** 直接写入一条完整队列条目（原待办身份固定，用于恢复编排与场景播种） */
+export async function saveQueueItem(item: OfflineQueueItem): Promise<void> {
+  try {
+    await idbPut(QUEUE_STORE, item)
+  } catch {
+    // IndexedDB 不可用时走 localStorage 镜像
+  }
+  const mirror = readQueueFromLS()
+  const idx = mirror.findIndex((q) => q.id === item.id)
+  if (idx >= 0) mirror[idx] = item
+  else mirror.push(item)
+  writeQueueToLS(mirror)
+}
+
 export async function enqueueOffline(item: Omit<OfflineQueueItem, 'id' | 'createdAt' | 'retryCount'>): Promise<string> {
   const id = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
   const queueItem: OfflineQueueItem = { ...item, id, createdAt: Date.now(), retryCount: 0 }
-  try {
-    await idbPut(QUEUE_STORE, queueItem)
-  } catch {
-    // localStorage fallback
-  }
+  await saveQueueItem(queueItem)
   return id
 }
 
 export async function getPendingQueue(): Promise<OfflineQueueItem[]> {
   try {
     const items = await idbGetAll(QUEUE_STORE) as OfflineQueueItem[]
-    return items.sort((a, b) => a.createdAt - b.createdAt)
+    if (Array.isArray(items) && items.length > 0) {
+      const sorted = items.sort((a, b) => a.createdAt - b.createdAt)
+      // 用 IndexedDB 结果校正 localStorage 镜像
+      writeQueueToLS(sorted)
+      return sorted
+    }
   } catch {
-    return []
+    // 落到 localStorage 回退
   }
+  return readQueueFromLS().sort((a, b) => a.createdAt - b.createdAt)
 }
 
 export async function updateQueueItem(id: string, updates: Partial<OfflineQueueItem>): Promise<void> {
+  let existing: OfflineQueueItem | undefined
   try {
-    const existing = await idbGet(QUEUE_STORE, id) as OfflineQueueItem | undefined
-    if (existing) {
-      await idbPut(QUEUE_STORE, { ...existing, ...updates })
-    }
+    existing = await idbGet(QUEUE_STORE, id) as OfflineQueueItem | undefined
   } catch {
-    // ignore
+    existing = undefined
   }
+  if (!existing) {
+    existing = readQueueFromLS().find((q) => q.id === id)
+  }
+  if (!existing) return
+  const merged: OfflineQueueItem = { ...existing, ...updates, id }
+  await saveQueueItem(merged)
 }
 
 export async function removeQueueItem(id: string): Promise<void> {
@@ -219,10 +324,56 @@ export async function removeQueueItem(id: string): Promise<void> {
   } catch {
     // ignore
   }
+  writeQueueToLS(readQueueFromLS().filter((q) => q.id !== id))
 }
 
 export async function clearQueue(): Promise<void> {
   // clearing not needed currently
+}
+
+// ── 同步元数据 / 登记回执 Blob（sync-meta store + localStorage 镜像） ──
+
+export async function putSyncBlob(key: string, blob: unknown): Promise<void> {
+  try {
+    await idbPut(SYNC_STORE, { key, blob })
+  } catch {
+    // 镜像兜底
+  }
+  const blobs = readSyncBlobsFromLS()
+  blobs[key] = blob
+  writeSyncBlobsToLS(blobs)
+}
+
+export async function getSyncBlob<T>(key: string): Promise<T | undefined> {
+  try {
+    const record = await idbGet(SYNC_STORE, key) as { key: string; blob?: T } | undefined
+    if (record && 'blob' in record) return record.blob
+  } catch {
+    // fall through
+  }
+  return readSyncBlobsFromLS()[key] as T | undefined
+}
+
+/** 列出指定前缀的全部 blob，返回 key → blob */
+export async function listSyncBlobs<T = unknown>(prefix?: string): Promise<Record<string, T>> {
+  const out: Record<string, T> = {}
+  try {
+    const records = await idbGetAll(SYNC_STORE) as Array<{ key: string; blob?: T; lastSynced?: number }>
+    for (const record of records) {
+      if (!record || typeof record.key !== 'string' || !('blob' in record)) continue
+      if (prefix && !record.key.startsWith(prefix)) continue
+      out[record.key] = record.blob as T
+    }
+  } catch {
+    // fall through to mirror
+  }
+  if (Object.keys(out).length === 0) {
+    const mirror = readSyncBlobsFromLS()
+    for (const [key, blob] of Object.entries(mirror)) {
+      if (!prefix || key.startsWith(prefix)) out[key] = blob as T
+    }
+  }
+  return out
 }
 
 // ── 跨模块关联 ──

@@ -60,6 +60,24 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.key === 'reading'"
+              class="link trace-link"
+              type="button"
+              :data-testid="`trace-reading-${row.id}`"
+              @click="traceReading(row)"
+            >
+              现场凭据
+            </button>
+            <button
+              v-if="meta.key === 'report'"
+              class="link trace-link"
+              type="button"
+              :data-testid="`trace-report-${row.id}`"
+              @click="traceReport(row)"
+            >
+              回查读数
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -95,6 +113,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 
 import {
   createEntry,
@@ -106,6 +125,7 @@ import {
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
+const router = useRouter()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
@@ -174,6 +194,18 @@ async function runAction(action: string, row: EntryRow) {
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
+}
+
+// 读数 → 同步中心的「数值 → 现场凭据」回查链（领班日报同一条链路）
+function traceReading(row: EntryRow) {
+  const no = String(row['登记编号'] ?? '').trim() || String(row.id)
+  void router.push({ path: '/sync', query: { trace: no } })
+}
+
+function traceReport(row: EntryRow) {
+  const date = String(row['日报日期'] ?? '').trim()
+  const no = String(row['登记编号'] ?? '').trim()
+  void router.push({ path: '/sync', query: { trace: date || no || String(row.id) } })
 }
 
 let requestNumber = 0

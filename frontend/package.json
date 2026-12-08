@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "typecheck": "vue-tsc --noEmit"
+    "typecheck": "vue-tsc --noEmit",
+    "check:recovery": "node --experimental-strip-types scripts/reading-recovery.check.ts"
   },
   "dependencies": {
     "vue": "^3.4.21",

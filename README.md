@@ -63,6 +63,26 @@ npm run build
 | 告警推送 | `alert` | 告警推送 | 告警级别、告警内容、涉及设备 |
 | 巡检汇总 | `bundle` | 巡检汇总 | 汇总日期、覆盖区域、完成率 |
 
+## 读数同步失败恢复（电梯口弱网 / R17 · 40 kPa）
+
+`/sync` 离线同步中心针对读数抄表的「信号丢失—恢复」重复计数风险做了幂等恢复：
+
+- **原待办是稳定锚点**：每条读数待办保留队列条目 id（`todoId`）、不可变的首次受理编号（如 `R17`）和原始快照（仪表编号 / 抄表时间 / 读数 / 单位），刷新、切后台、确认迟到都不覆盖原始点位与采集时间。
+- **先对账再落盘**：手工补传与自动同步共用 `src/api/reading-recovery.ts` 的 `reconcileReadingTodo`，按「原待办链接 → 登记编号 → 读数指纹」三层核对 `reading` 台账；已落单只采纳既有编号并回写回执，未落盘才首次登记。同一待办的在途调用合并、台账写串行化，并发提交也只占一个有效登记号。
+- **两类状态可见**：同步清单按台账实际内容把读数分为「已落单」（绿，显示台账有效编号与命中方式）和「待投递」（黄，保留原记录可在回执抽屉里更正后继续办）；重试前的预案明确写出「不会再次登记 / 将首次登记」，成功与否只以台账落盘为准，不因网络恢复显示成功。
+- **登记回执档案**：回执写入 `sync-meta`（并镜像 localStorage），待办清理后夜班仍可按 `R17` 检索「已交账 / 待投递」与完整受理轨迹；队列本身在 IndexedDB `offline-queue` 与 localStorage 双份持久化。
+- **日报 → 读数 → 现场凭据回查**：`traceReading` 沿日报引用 / 日期关联到有效读数，再取照片号、凭据编号、点位、采集人、定位；读数台账行新增「现场凭据」按钮、巡检日报行新增「回查读数」按钮，均跳到 `/sync?trace=<编号或日期>` 打开凭据链。
+- **演练场景**：同步中心右上角「载入电梯口 R17 演练场景」一键构造 R17（40 kPa，台账已落单但确认迟到、原待办未清理）与 R18（36 kPa，仍待投递）及关联领班日报，可反复演练手工 / 自动补传。
+
+核心纯规则在 `frontend/src/domain/reading-recovery.ts`（不依赖 Vue / IndexedDB），可运行零依赖自检：
+
+```bash
+cd frontend
+npm run check:recovery
+```
+
+浏览器控制台还暴露了 `window.__readingRecovery`（`getReadingTodoViews` / `manualRetryReadingTodo` / `syncAllReadingTodos` / `traceReading` / `loadR17DrillScenario` 等），便于现场排障与自动化核验。
+
 ## 约定
 
 - 所有模块共享 `frontend/src/views/WorkbenchView.vue|tsx`，读写统一走
